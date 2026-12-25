@@ -9,3 +9,7 @@ google-auth
 google-auth-oauthlib
 pandas
 tzdata; sys_platform == "win32"
+openpyxl
+xlrd
+pdfplumber
+pywin32; sys_platform == "win32"

@@ -1,4 +1,14 @@
 import os
+import sqlite3
+import re
+import tempfile
+from contextlib import contextmanager, ExitStack
+import unicodedata
+from time import monotonic
+from uuid import uuid4
+
+import pandas as pd
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,6 +20,349 @@ import history_store
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
+
+
+HOME_LIST = "ご自宅配送リスト"
+SHIPPING = "送り状発行用データ（パスワード解除済み）"
+LETTERS = "お手紙（Word）"
+YAMATO = "ヤマト送り状（PDF）"
+BUILDING = "アパートマンション名"
+DATE = "受付日・QC完了品配送日"
+NUMBER = "修理No・デヂエNo・お預かりNO"
+EXCEL_FIELDS = ("郵便番号", "電話番号", "住所", BUILDING)
+
+
+def compact(value):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value)))
+
+
+def normalize_number(value):
+    return compact(value).upper().rstrip(".")
+
+
+def digits(value):
+    return re.sub(r"\D", "", compact(value))
+
+
+def date_string(value):
+    text = compact(value)
+    match = re.match(r"(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})", text)
+    if match:
+        try:
+            return datetime(*map(int, match.groups())).date().isoformat()
+        except ValueError:
+            return text
+    return text
+
+
+def split_address(value):
+    lines = [compact(line) for line in value.splitlines() if compact(line)]
+    phone = ""
+    if lines and re.fullmatch(r"(?:TEL[.:]?|電話番号:?)?0[\d()ー‐―-]+", lines[-1], re.I):
+        if len(digits(lines[-1])) in (10, 11):
+            phone = digits(lines.pop())
+    return (lines[0] if lines else "", "".join(lines[1:]), phone)
+
+
+def parse_excel(file_obj, *, home_list=False):
+    df = pd.read_excel(file_obj, dtype=str, keep_default_na=False)
+    df.columns = [str(c).split("\n")[0].strip().rstrip("★") for c in df.columns]
+    pos, expected = (2, "修理NO") if home_list else (32, "デヂエNO")
+    if len(df.columns) <= pos or normalize_number(df.columns[pos]) != expected:
+        raise ValueError("C列「修理No」を確認してください。" if home_list else "AG列「デヂエNo」を確認してください。")
+    records = []
+    for i, row in df.iterrows():
+        if not any(str(v).strip() for v in row):
+            continue
+        if not home_list and compact(row.get("お客様管理番号", "")) == "サンプル行":
+            continue
+        record = {NUMBER: normalize_number(row.iloc[pos]), "位置": f"{i + 2}行目"}
+        if home_list:
+            address, building, phone = split_address(row.get("住所", ""))
+            record.update({"住所": address, BUILDING: building, "電話番号": phone,
+                           "郵便番号": digits(row.get("郵便番号", "")),
+                           "氏名": compact(row.get("お名前", "")),
+                           DATE: date_string(row.get("QC完了品配送日", ""))})
+        else:
+            record.update({"住所": compact(row.get("お届け先住所", "")),
+                           BUILDING: compact(row.get("お届け先住所（アパートマンション名）",
+                                                      row.get("お届け先住所(アパートマンション名)", ""))),
+                           "電話番号": digits(row.get("お届け先電話番号", "")),
+                           "郵便番号": digits(row.get("お届け先郵便番号", "")),
+                           "氏名": compact(row.get("お届け先名", ""))})
+        records.append(record)
+    if not records:
+        raise ValueError("照合できるデータ行がありません。")
+    return records
+
+
+def parse_yamato(files):
+    import pdfplumber
+    pages = []
+    for upload in files:
+        upload.seek(0)
+        with pdfplumber.open(upload) as pdf:
+            for number, page in enumerate(pdf.pages, 1):
+                text = compact(page.extract_text() or "")
+                dates = re.findall(r"受付日[:：]?(\d{4}[年./-]\d{1,2}[月./-]\d{1,2})", text)
+                pages.append((f"{upload.name} p.{number}", {date_string(v) for v in dates}))
+    return pages
+
+
+@contextmanager
+def word_session(report):
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    try:
+        if report:
+            report("Wordの起動")
+        word = win32com.client.DispatchEx("Word.Application")
+        try:
+            word.AutomationSecurity = 3
+            yield word
+        finally:
+            word.Quit(False)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def read_document(upload, report=None, word=None):
+    if Path(upload.name).suffix.lower() == ".doc":
+        if word is None:
+            with word_session(report) as session:
+                return read_document(upload, report, session)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "letter.doc"
+            path.write_bytes(upload.getvalue())
+            if report:
+                report("文書を開く")
+            doc = word.Documents.Open(str(path), ReadOnly=True, AddToRecentFiles=False)
+            try:
+                if report:
+                    report("本文・ヘッダー等の抽出")
+                parts = [doc.Content.Text]
+                for story in doc.StoryRanges:
+                    if story.StoryType in (5, 6, 7, 8, 9, 10, 11):
+                        while story is not None:
+                            parts.append(story.Text)
+                            story = story.NextStoryRange
+                return "\n".join(parts)
+            finally:
+                doc.Close(False)
+
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    parts = []
+    with ZipFile(upload) as archive:
+        for name in archive.namelist():
+            if re.fullmatch(r"word/(document|header\d*|footer\d*)\.xml", name):
+                for _, element in ET.iterparse(archive.open(name)):
+                    if element.tag == ns + "t":
+                        parts.append(element.text or "")
+                    elif element.tag in (ns + "p", ns + "tab", ns + "br"):
+                        parts.append("\n")
+    return "".join(parts)
+
+
+def letter_records(text, filename):
+    text = unicodedata.normalize("NFKC", text).replace("\x07", " ")
+    matches = re.finditer(
+        r"お\s*預\s*か\s*り\s*(?:N\s*O\.?|番号)\s*[:#]?\s*"
+        r"([0-9A-Za-z_-]*[0-9][0-9A-Za-z_-]*)", text, re.I)
+    records = []
+    for match in matches:
+        name = re.search(r"([^\r\n様]+)様[\s【(「\[]*$", text[:match.start()])
+        records.append({NUMBER: normalize_number(match[1]),
+                        "氏名": compact(name[1]) if name else "", "位置": filename})
+    return records or [{NUMBER: "", "氏名": "", "位置": filename}]
+
+
+def parse_documents(files, report=None):
+    records = []
+    with ExitStack() as stack:
+        word = None
+        for upload in files:
+            if word is None and Path(upload.name).suffix.lower() == ".doc":
+                word = stack.enter_context(word_session(report))
+            text = read_document(upload, report, word)
+            if report:
+                report("お預かりNOと氏名の抽出")
+            records.extend(letter_records(text, upload.name))
+    return records
+
+
+def compare(sources, pages=None):
+    ignored = set(filter(None, (os.getenv("DELIVERY_IGNORE_NUMBER", "").strip(),)))
+    conditional = os.getenv("DELIVERY_OPTIONAL_LETTER_NUMBER", "").strip()
+    if conditional and LETTERS in sources and not any(r[NUMBER] == conditional for r in sources[LETTERS]):
+        ignored.add(conditional)
+    sources = {label: [r for r in rows if r[NUMBER] not in ignored]
+               for label, rows in sources.items()}
+    errors = []
+    def issue(field, key, values):
+        errors.append({"対象項目": field, "照合番号": key, **values})
+
+    if pages is not None and sources.get(HOME_LIST):
+        # A PDF may contain several copies of the same label. Compare batch dates.
+        dates = set()
+        for page, found in pages:
+            dates.update(found)
+            if not found:
+                issue(DATE, "", {YAMATO: f"{page} 受付日を読取不可"})
+        home_dates = {r[DATE] for r in sources[HOME_LIST]}
+        if not pages or (dates and dates != home_dates) or "" in home_dates:
+            issue(DATE, "", {YAMATO: "、".join(sorted(dates)) or "読取不可",
+                             HOME_LIST: "、".join(sorted(d or "空欄" for d in home_dates))})
+
+    if len(sources) < 2:
+        return errors
+    grouped = {}
+    for label, rows in sources.items():
+        for row in rows:
+            key = row[NUMBER]
+            if not key:
+                issue(NUMBER, "", {label: row["位置"] + " 番号なし"})
+                continue
+            grouped.setdefault(key, {}).setdefault(label, []).append(row)
+    for key, present in grouped.items():
+        if len(present) != len(sources):
+            issue(NUMBER, key, {label: "あり" if label in present else "該当なし"
+                                for label in sources})
+        for field in (*EXCEL_FIELDS, "氏名"):
+            values = {label: {row[field] for row in rows}
+                      for label, rows in present.items() if field in rows[0]}
+            if len(values) < 2:
+                continue
+            distinct = set.union(*values.values())
+            if len(distinct) > 1 or ("" in distinct and field != BUILDING):
+                issue(field, key, {label: "、".join(sorted(v or "空欄" for v in items))
+                                   for label, items in values.items()})
+    return errors
+
+
+class CheckProgress:
+    def __init__(self, st, signature):
+        self.st = st
+        self.total = len(signature)
+        self.done = 0
+        self.bar = st.progress(0)
+        self.path = Path(tempfile.gettempdir()) / "delivery_check.log"
+        self.run = uuid4().hex[:8]
+        self.task = "相互チェック"
+        self.start = monotonic()
+        self.report("開始")
+
+    def report(self, message, finished=False):
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        status = f"{self.done}/{self.total}件 読込済み ｜ {self.task} ｜ {message}"
+        if self.path:
+            try:
+                with self.path.open("a", encoding="utf-8") as log:
+                    log.write(f"{stamp} [{self.run}] {status}\n")
+            except OSError:
+                self.path = None
+                self.st.warning("ログファイルに書き込めませんでした。")
+        self.bar.progress(1.0 if finished else self.done / (self.total + 1), text=status)
+
+    def track(self, uploads):
+        for upload in uploads:
+            self.task = f"{self.done + 1}件目 {upload.name!s}".replace("\n", " ").replace("\r", " ")
+            started = monotonic()
+            self.report("読み込み開始")
+            yield upload
+            self.done += 1
+            self.report(f"読み込み完了 ({monotonic() - started:.1f}秒)")
+
+    def fail(self, exc):
+        self.report(f"エラーで中断 ({type(exc).__name__})")
+
+
+def render_delivery_check(st):
+    st.caption("完了後は「発送日当日」のWチェックにチェックを入れてください。")
+    left, right = st.columns(2)
+    files = {}
+    for label, types, multiple in [
+        (YAMATO, ["pdf"], True),
+        (LETTERS, ["docx", "doc", "docm"], True),
+        (HOME_LIST, ["xlsx", "xls"], False),
+        (SHIPPING, ["xlsx", "xls"], False),
+    ]:
+        column = left if multiple else right
+        upload = column.file_uploader(label, type=types, accept_multiple_files=multiple,
+                                      key="delivery_check_" + label)
+        if upload:
+            files[label] = upload
+
+    signature = tuple(f.file_id for group in files.values()
+                      for f in (group if isinstance(group, list) else [group]))
+    key = "delivery_check_result_v3"
+    if st.session_state.get(key, (None,))[0] != signature:
+        st.session_state.pop(key, None)
+    if st.button("相互チェックを実行", type="primary", disabled=len(files) < 2):
+        st.session_state.pop(key, None)
+        if YAMATO in files and HOME_LIST not in files:
+            st.error("受付日の照合にはご自宅配送リストが必要です。")
+            return
+        sources = {}
+        pages = None
+        progress = CheckProgress(st, signature)
+        with st.spinner("照合中…"):
+            for label, upload in files.items():
+                try:
+                    if label == YAMATO:
+                        pages = parse_yamato(progress.track(upload))
+                        continue
+                    if label == LETTERS:
+                        started = monotonic()
+                        sources[LETTERS] = parse_documents(progress.track(upload), progress.report)
+                        progress.task = "お手紙の読み込み"
+                        progress.report(f"{len(upload)}ファイル完了 ({monotonic() - started:.1f}秒)")
+                        continue
+                    for book in progress.track([upload]):
+                        sources[label] = parse_excel(book, home_list=label == HOME_LIST)
+                except ImportError as exc:
+                    progress.fail(exc)
+                    st.error(
+                        f"{label} の読み込みに必要なライブラリを利用できません。"
+                        "アプリを終了し、AI配送アプリ(モック).bat から起動し直してください。"
+                        "解消しない場合は setup_delivery_check.bat を実行してエラーを確認してください。"
+                        f"（{exc}）"
+                    )
+                    return
+                except Exception as exc:
+                    progress.fail(exc)
+                    st.error(f"{label} を読み込めませんでした。{exc}")
+                    return
+            counts = "　".join(f"{name} {len(rows)}件" for name, rows in sources.items())
+            try:
+                progress.task = "指定項目の照合"
+                progress.report("開始")
+                if pages is not None:
+                    counts += f"　{YAMATO} {len(pages)}ページ"
+                errors = compare(sources, pages)
+            except Exception as exc:
+                progress.fail(exc)
+                st.error(f"{progress.task}に失敗しました。{exc}")
+                return
+            st.session_state[key] = signature, counts, errors
+            progress.task = "相互チェック"
+            progress.report(f"完了 要確認 {len(errors)}件 ({monotonic() - progress.start:.1f}秒)", finished=True)
+
+    if key in st.session_state:
+        _, counts, errors = st.session_state[key]
+        st.caption(counts)
+        if errors:
+            st.error(f"差分・不足・要確認が {len(errors)} 件あります。")
+            frame = pd.DataFrame(errors)
+            st.dataframe(frame, hide_index=True, use_container_width=True)
+            st.download_button("エラー結果をCSVでダウンロード",
+                               frame.to_csv(index=False).encode("utf-8-sig"),
+                               "check_errors.csv", "text/csv")
+        else:
+            st.success("読み取ったデータに差分・不足はありません。")
 
 
 GOOGLE_SHEETS_SCOPES = [
@@ -249,6 +602,31 @@ def update_case_status(case_id, status):
         value_input_option="RAW",
     )
 
+def progress(case_id, item=None, checked=False):
+    folder = Path(os.getenv("LOCALAPPDATA", Path.home())) / "AI-Delivery-Mock"
+    folder.mkdir(parents=True, exist_ok=True)
+    sheet = os.getenv("MOCK_HISTORY_SPREADSHEET_ID", "")
+    with closing(sqlite3.connect(folder / "checks.sqlite3")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS checks (sheet TEXT, cid TEXT, item TEXT, PRIMARY KEY(sheet,cid,item))")
+        if item is None:
+            return {row[0] for row in db.execute(
+                "SELECT item FROM checks WHERE sheet=? AND cid=?", (sheet, case_id)
+            )}
+        db.execute(
+            "INSERT OR IGNORE INTO checks VALUES (?,?,?)" if checked else
+            "DELETE FROM checks WHERE sheet=? AND cid=? AND item=?",
+            (sheet, case_id, item),
+        )
+
+
+def save_check(case_id, key, item):
+    try:
+        progress(case_id, item, st.session_state[key])
+    except (OSError, sqlite3.Error):
+        st.session_state[key] = not st.session_state[key]
+        st.error("チェックを保存できなかったため、変更を戻しました。")
+
+
 def open_case(case):
     """新形式の作業履歴から、確認済みフェーズを復元する。"""
     history_store.case_number(case["case_id"])
@@ -268,10 +646,11 @@ def open_case(case):
     }
 
 
+    saved = progress(case["case_id"])
     # 前の案件の一時状態を消す
     for key in list(st.session_state):
         if key.startswith(
-            tuple(PHASE_COUNTS) + ("history_event_id_",)
+            tuple(PHASE_COUNTS) + ("history_event_id_", "delivery_check_")
         ) or key in (
             "case_closed",
             "classification_result",
@@ -290,11 +669,14 @@ def open_case(case):
         st.session_state[f"{phase}_confirmed"] = complete
 
         for i in range(1, count + 1):
-            st.session_state[f"{phase}_check_{i}"] = complete
+            item = phase + ":" + ITEMS[phase][i - 1]
+            st.session_state[f"{phase}_check_{i}"] = complete or item in saved
 
     st.session_state["active_case_id"] = case["case_id"]
     st.session_state["active_shipping_date"] = case["shipping_date"]
     st.session_state["case_closed"] = closed
+    if st.query_params.get("case") != case["case_id"]:
+        st.query_params["case"] = case["case_id"]
 
 def append_history(
     phase_name: str,
@@ -463,6 +845,7 @@ def confirm_close():
             )
             return
 
+        st.query_params.pop("case", None)
         st.session_state.pop("active_case_id", None)
         st.session_state["case_notice"] = (
             f"{case_id}をクローズしました。"
@@ -476,19 +859,29 @@ st.set_page_config(page_title="AI配送業務支援アプリ")
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Lato:wght@400;700&display=swap');
+:root {
+    --app-font: Meiryo, "メイリオ", sans-serif;
+}
+
+.stApp [data-testid="stMain"] {
+    min-height: 0;
+    overflow-y: auto;
+}
+
+/* Keep Streamlit's scroll viewport at its native size. */
+@media screen and (max-resolution: 0.5dppx) {
+    .stApp [data-testid="stMainBlockContainer"] { zoom: 3.5; }
+}
 
 .stApp {
-    --app-font: "Lato", Arial, Helvetica, "游ゴシック体",
-        "Yu Gothic", YuGothic, "游ゴシック Medium",
-        "Yu Gothic Medium", "Hiragino Kaku Gothic Pro",
-        Meiryo, sans-serif;
     background-color: #FAF8F5;
     color: #302B27;
     font-family: var(--app-font);
 }
 
-.stApp :is(h1, h2, h3, h4, h5, h6, p, label, input, textarea, button, select) {
+.stApp :is(h1, h2, h3, h4, h5, h6, p, label, input, textarea, button, select,
+           option, a, li, small, pre, code, th, td, summary),
+.stApp input::placeholder, .stApp textarea::placeholder, .stApp input::file-selector-button {
     font-family: var(--app-font) !important;
 }
 
@@ -555,6 +948,15 @@ if "active_case_id" not in st.session_state:
             case["case_id"]: case
             for case in cases
         }
+
+        resume = st.query_params.get("case")
+        if resume in mapping:
+            try:
+                open_case(mapping[resume])
+            except Exception as error:
+                st.error(f"案件を復元できません（{type(error).__name__}）。")
+            else:
+                st.rerun()
 
         selected = st.selectbox(
             "再開する案件",
@@ -667,6 +1069,7 @@ cases_column, history_column, _ = st.columns([1, 1, 4])
 
 with cases_column:
     if st.button("案件一覧を開く", type="primary"):
+        st.query_params.pop("case", None)
         st.session_state.pop("active_case_id", None)
         st.rerun()
 
@@ -775,8 +1178,13 @@ with st.expander("問い合わせの分類・返信下書き"):
 # ---------- チェックリスト ----------
 
 st.header("発送業務チェックリスト")
+st.caption("途中のチェックはこのPCに案件ごとに自動保存されます。")
 
 for phase, labels in ITEMS.items():
+    if phase == "relation":
+        with st.expander("ご自宅配送Wチェック"):
+            render_delivery_check(st)
+
     confirmed = st.session_state.get(
         f"{phase}_confirmed",
         False,
@@ -785,7 +1193,9 @@ for phase, labels in ITEMS.items():
         " ✓確認済み" if confirmed else ""
     )
 
-    with st.expander(title):
+    with st.expander(title, expanded=not confirmed and any(
+        st.session_state.get(f"{phase}_check_{i}") for i in range(1, len(labels) + 1)
+    )):
         for i, label in enumerate(labels, 1):
             if phase == "shipping_day" and i in (1, 7):
                 st.subheader(
@@ -795,6 +1205,8 @@ for phase, labels in ITEMS.items():
             st.checkbox(
                 label,
                 key=f"{phase}_check_{i}",
+                on_change=save_check,
+                args=(st.session_state["active_case_id"], f"{phase}_check_{i}", phase + ":" + label),
                 disabled=closed or confirmed,
             )
 
